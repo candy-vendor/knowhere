@@ -24,6 +24,22 @@
 #include "diskann/defaults.h"
 #include "diskann/utils.h"
 #include "diskann/aisaq_pq_reader.h"
+#include "diskann/ub_pq_remote.h"
+
+// 全局偏移 → 本地 PQ 文件偏移（支持 "头部 + 分片" 布局）
+static uint64_t ubpq_map_off(uint64_t x) {
+    static const uint64_t begin = []() {
+        const char* b = getenv("KNOWHERE_UB_PQ_MAP_BEGIN");
+        return b ? strtoull(b, nullptr, 10) : (uint64_t)0;
+    }();
+    static const uint64_t hdr = []() {
+        const char* h = getenv("KNOWHERE_UB_PQ_HDR");
+        return h ? strtoull(h, nullptr, 10) : (uint64_t)0;
+    }();
+    if (hdr != 0 && x < hdr) return x;
+    return x - begin + hdr;
+}
+
 
 #define SECTOR_SIZE 512
 namespace diskann {
@@ -517,6 +533,9 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
     std::map<uint64_t, uint32_t> sectors_map; /* start sector -> index map */
     uint32_t read_sector_count = 0;
     struct AisaqPQReaderContext_aio::io_data *io_data;
+    diskann::ubpq::Remote *ubr = diskann::ubpq::Remote::get();
+    std::vector<std::tuple<uint64_t, uint32_t, uint8_t *>> remote_reqs;
+    std::vector<std::pair<uint32_t, uint8_t *>> remote_done;
     assert(aio_ctx.m_pending_io_count == 0);
     aio_ctx.m_pending_io_completion_events_count = 0;
     io_count = 0;
@@ -564,6 +583,23 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
             io_data->vector_id = ids[i];
             io_data->vector_index = i;
         }
+        if (ubr != nullptr &&
+            !ubr->is_local(io_data->from_sector * SECTOR_SIZE,
+                           (uint64_t)read_sector_count * SECTOR_SIZE)) {
+            io_data->hooked = -1;
+            io_data->root_io = true;
+            io_data->buff = get_free_data_buffer(aio_ctx);
+            if (io_data->buff == nullptr) {
+                LOG_KNOWHERE_ERROR_ << "No data buffer for remote PQ vectors";
+                drain_ios(aio_ctx);
+                return -1;
+            }
+            remote_reqs.emplace_back(io_data->from_sector * SECTOR_SIZE,
+                                     read_sector_count * SECTOR_SIZE, io_data->buff);
+            remote_done.emplace_back(io_data->vector_index, io_data->buff);
+            aio_ctx.m_io_data_count++;
+            continue;
+        }
         auto sectors_map_it = sectors_map.find(io_data->from_sector);
         if (sectors_map_it != sectors_map.end() &&
             aio_ctx.m_io_data[sectors_map_it->second].to_sector >= io_data->to_sector) {
@@ -585,7 +621,8 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
             }
             io_data->root_io = true;
             io_prep_pread(&io_data->iocb, aio_ctx.m_fd, io_data->buff,
-                          read_sector_count * SECTOR_SIZE, io_data->from_sector * SECTOR_SIZE);
+                          read_sector_count * SECTOR_SIZE,
+                          ubpq_map_off(io_data->from_sector * SECTOR_SIZE));
             /* must be set after io_prep_pread */
             io_data->iocb.data = io_data;
             aio_ctx.m_iocbs_ptr[io_count] = &io_data->iocb;
@@ -604,6 +641,17 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
         return -1;
     }
     aio_ctx.m_pending_io_count = io_count;
+
+    if (!remote_reqs.empty()) {
+        if (ubr->fetch(remote_reqs) != 0) {
+            LOG_KNOWHERE_ERROR_ << "Remote PQ fetch failed";
+            for (auto &d : remote_done) aio_ctx.m_free_data_buffers.push_back(d.second);
+            aio_ctx.m_io_data_count = 0;
+            drain_ios(aio_ctx);
+            return -1;
+        }
+        for (auto &d : remote_done) add_pending_io_completion_event(aio_ctx, d.first);
+    }
     return 0;
 }
 
@@ -813,6 +861,10 @@ int AisaqPQReader::init_reader_common(const char *pq_file_path, bool rearranged)
         expected_file_size = (sizeof(uint32_t) * 2) + ((uint64_t) m_num_vectors * m_pq_vector_size);
     }
 	/* validate file size */
+    if (const char* shard = std::getenv("KNOWHERE_UB_PQ_SHARD_SIZE")) {
+        expected_file_size = strtoull(shard, nullptr, 10);
+    }
+
     if (fileSize != expected_file_size) {
         LOG_KNOWHERE_ERROR_ << "pq vectors file " << pq_file_path << " does not match meta data";
         return -1;

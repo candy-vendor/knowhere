@@ -979,7 +979,11 @@ int PQFlashAisaqIndex<T>::aisaq_load(uint32_t num_threads,
     READ_U64(index_metadata, __md_file_size);        /* file_size */
     READ_U64(index_metadata, __md_max_degree);       /* max_degree */
     READ_U64(index_metadata, __md_rearranged_index); /* rearranged_index */
-    if (get_file_size(this->disk_index_file) != __md_file_size) {
+        uint64_t __expected_size = __md_file_size;
+    if (const char* shard = std::getenv("KNOWHERE_UB_SHARD_SIZE")) {
+        __expected_size = strtoull(shard, nullptr, 10);
+    }
+    if (get_file_size(this->disk_index_file) != __expected_size) {
         std::stringstream stream;
         stream << "Error: Loading index. Incorrect file size, file '"
                << this->disk_index_file

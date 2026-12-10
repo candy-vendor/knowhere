@@ -207,6 +207,11 @@ class UbAlignedFileReader : public AlignedFileReader {
     uint64_t served() const { return served_.load(std::memory_order_relaxed); }
 
  private:
+    uint64_t map_off(uint64_t x) const {
+        if (local_hdr_ != 0 && x < local_hdr_) return x;
+        return x - local_map_begin_ + local_hdr_;
+    }
+
     // 读取环境变量，打开本地文件，确定本地区间
     void setup_local_range() {
         const char* file = std::getenv("KNOWHERE_UB_LOCAL_FILE");
@@ -221,6 +226,10 @@ class UbAlignedFileReader : public AlignedFileReader {
 
         local_begin_ = begin ? strtoull(begin, nullptr, 10) : 0;
         local_end_ = end ? strtoull(end, nullptr, 10) : 0;
+        const char* mb = std::getenv("KNOWHERE_UB_LOCAL_MAP_BEGIN");
+        const char* hd = std::getenv("KNOWHERE_UB_LOCAL_HDR");
+        local_map_begin_ = mb ? strtoull(mb, nullptr, 10) : 0;
+        local_hdr_ = hd ? strtoull(hd, nullptr, 10) : 0;
 
         // 默认与 DiskANN 的 LinuxAlignedFileReader 一致：O_DIRECT
         bool want_direct = !((direct != nullptr) && (std::string(direct) == "0"));
@@ -257,6 +266,7 @@ class UbAlignedFileReader : public AlignedFileReader {
         if (local_fd_ < 0) {
             return false;
         }
+        if (local_hdr_ != 0 && offset + len <= local_hdr_) return true;
         return offset >= local_begin_ && (offset + len) <= local_end_;
     }
 
@@ -295,7 +305,7 @@ class UbAlignedFileReader : public AlignedFileReader {
     void do_local_batch(std::vector<AlignedRead>& locals) {
         if (!direct_) {
             for (auto& r : locals) {
-                ssize_t got = pread(local_fd_, r.buf, r.len, static_cast<off_t>(r.offset));
+                ssize_t got = pread(local_fd_, r.buf, r.len, static_cast<off_t>(map_off(r.offset)));
                 if (got != static_cast<ssize_t>(r.len)) {
                     fprintf(stderr, "[ub-reader] local pread failed: off=%llu len=%llu got=%zd\n",
                             (unsigned long long)r.offset, (unsigned long long)r.len, got);
@@ -328,7 +338,7 @@ class UbAlignedFileReader : public AlignedFileReader {
         io_context_t ctx = tls_ctx;
         if (ctx == nullptr) {
             for (auto& c : chunks) {
-                ssize_t got = pread(local_fd_, c.dst, c.len, static_cast<off_t>(c.off));
+                ssize_t got = pread(local_fd_, c.dst, c.len, static_cast<off_t>(map_off(c.off)));
                 if (got != static_cast<ssize_t>(c.len)) {
                     throw std::runtime_error("UbAlignedFileReader: local sync read failed");
                 }
@@ -372,7 +382,7 @@ class UbAlignedFileReader : public AlignedFileReader {
                     if (blk_len > 2 * kSlotData) {
                         blk_len = 2 * kSlotData;
                     }
-                    ssize_t got = pread(local_fd_, lb.pool[k], blk_len, static_cast<off_t>(blk_off));
+                    ssize_t got = pread(local_fd_, lb.pool[k], blk_len, static_cast<off_t>(map_off(blk_off)));
                     if (got != static_cast<ssize_t>(blk_len)) {
                         fprintf(stderr, "[ub-reader] local aligned pread failed: off=%llu len=%zu got=%zd\n",
                                 (unsigned long long)blk_off, blk_len, got);
@@ -388,7 +398,7 @@ class UbAlignedFileReader : public AlignedFileReader {
                 bool direct = ((reinterpret_cast<uintptr_t>(c.dst) & 0xFFFu) == 0);
                 direct_flags[k] = direct ? 1 : 0;
                 void* buf = direct ? static_cast<void*>(c.dst) : lb.pool[k];
-                io_prep_pread(&iocbs[k], local_fd_, buf, c.len, static_cast<long long>(c.off));
+                io_prep_pread(&iocbs[k], local_fd_, buf, c.len, static_cast<long long>(map_off(c.off)));
                 iocbs[k].data = (void*)(uintptr_t)k;
                 ptrs[k] = &iocbs[k];
             }
@@ -467,6 +477,8 @@ class UbAlignedFileReader : public AlignedFileReader {
     int local_fd_ = -1;
     uint64_t local_begin_ = 0;
     uint64_t local_end_ = 0;
+    uint64_t local_map_begin_ = 0;   // 分片在全局空间里的起点
+    uint64_t local_hdr_ = 0;         // 文件开头保留的头部字节数
     bool direct_ = false;
 
     std::atomic<uint32_t> next_{0};
