@@ -3,7 +3,7 @@
 
 #include <cstdint>
 #include <memory>
-
+#include "ub_aligned_file_reader_v2.h"
 #include "diskann/aisaq.h"
 #include "diskann/aux_utils.h"
 #include "diskann/linux_aligned_file_reader.h"
@@ -13,6 +13,7 @@
 #include "filemanager/impl/LocalFileManager.h"
 #include "fmt/core.h"
 #include "index/diskann/aisaq_config.h"
+#include "index/diskann/ub_aligned_file_reader_v2.h"
 #include "index/diskann/pq_navigation_config.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/context.h"
@@ -540,7 +541,15 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
     // load diskann pq code and meta info
     std::shared_ptr<AlignedFileReader> reader = nullptr;
 
-    reader = std::make_shared<LinuxAlignedFileReader>();
+    const char* ub_shm = std::getenv("KNOWHERE_UB_SHM");
+    fprintf(stderr, "[ub-reader] branch: shm=%s\n", ub_shm ? ub_shm : "(null)");
+    if (ub_shm != nullptr) {
+        const char* mb = std::getenv("KNOWHERE_UB_SIZE_MB");
+        size_t ub_sz = (size_t)(mb ? atoll(mb) : 4) * 1024UL * 1024UL;
+        reader = std::make_shared<UbAlignedFileReader>(ub_shm, ub_sz);
+    } else {
+        reader = std::make_shared<LinuxAlignedFileReader>();
+    }
 
     ssd_graph_index_ = std::make_unique<diskann::PQFlashAisaqIndex<DataType>>(reader, diskann_metric);
 

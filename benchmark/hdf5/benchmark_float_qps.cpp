@@ -45,6 +45,23 @@ get_env<double>(const char* name, double& out) {
     return true;
 }
 
+inline std::vector<int32_t>
+get_env_int_list(const char* name, const std::vector<int32_t>& fallback) {
+    const char* val = std::getenv(name);          // 读环境变量
+    if (!val || val[0] == '\0') {
+        return fallback;                          // 没设置 → 返回默认值
+    }
+    std::vector<int32_t> out;
+    std::stringstream ss(val);                    // 按逗号切分
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) {
+            out.push_back(std::stoi(item));       // "100" → 100
+        }
+    }
+    return out.empty() ? fallback : out;
+}
+
 const int32_t GPU_DEVICE_ID = 0;
 
 class Benchmark_float_qps : public Benchmark_knowhere, public ::testing::Test {
@@ -336,7 +353,32 @@ class Benchmark_float_qps : public Benchmark_knowhere, public ::testing::Test {
             }
             return {left, recall_map[left]};
         };
-
+        
+        auto fixed_sls = get_env_int_list("SLS", {});
+        if (!fixed_sls.empty()) {
+            auto ds_ptr = knowhere::GenDataSet(nq_, dim_, xq_);
+            auto query = knowhere::ConvertToDataTypeIfNeeded<T>(ds_ptr);
+            for (auto sls : fixed_sls) {
+                conf[knowhere::indexparam::SEARCH_LIST_SIZE] = sls;
+                conf[knowhere::meta::TOPK] = topk_;
+                auto result = index_.value().Search(query, conf, nullptr);
+                float recall = CalcRecall(result.value()->GetIds(), nq_, topk_);
+                printf("\n[SWEEP] %s | %s(%s) | search_list_size=%d, k=%d, R@=%.4f, ram=%ld bytes\n",
+                       ann_test_name_.c_str(), index_type_.c_str(), data_type_str.c_str(), sls, topk_, recall,
+                       (long)index_.value().Size());
+                printf("================================================================================\n");
+                for (auto thread_num : THREAD_NUMs_) {
+                    CALC_TIME_SPAN(task<T>(conf, thread_num, nq_));
+                    printf("  thread_num = %2d, elapse = %6.3fs, VPS = %.3f\n", thread_num, TDIFF_, nq_ / TDIFF_);
+                    std::fflush(stdout);
+                }
+                printf("================================================================================\n");
+            }
+            printf("[%.3f s] Test '%s/%s' done (sweep)\n\n", get_time_diff(), ann_test_name_.c_str(),
+                   index_type_.c_str());
+            return;                                  // 跳过下面的二分查找
+        }
+        
         for (auto expected_recall : EXPECTED_RECALLs_) {
             auto [search_list_size, recall] = find_smallest_search_list_size(expected_recall);
             conf[knowhere::indexparam::SEARCH_LIST_SIZE] = search_list_size;
@@ -427,7 +469,7 @@ class Benchmark_float_qps : public Benchmark_knowhere, public ::testing::Test {
  protected:
     int32_t topk_ = 100;
     const std::vector<float> EXPECTED_RECALLs_ = {0.9};
-    const std::vector<int32_t> THREAD_NUMs_ = {48};
+    const std::vector<int32_t> THREAD_NUMs_ = get_env_int_list("THREADS", {48});
 
     // IVF index params
     const std::vector<int32_t> NLISTs_ = {1024};
@@ -595,6 +637,12 @@ TEST_F(Benchmark_float_qps, TEST_DISKANN) {
 
     if (get_env("TOPK", i))
         topk_ = i;
+        
+    if (get_env("DISK_PQ_DIMS", i))
+        conf[knowhere::indexparam::DISK_PQ_DIMS] = i;
+
+    if (get_env("SEARCH_CACHE_BUDGET_GB", d))
+        conf[knowhere::indexparam::SEARCH_CACHE_BUDGET_GB] = d;
 
     fs::create_directory(kDir);
     fs::create_directory(kL2IndexDir);
@@ -669,22 +717,29 @@ TEST_F(Benchmark_float_qps, TEST_AISAQ) {
     if (get_env("TOPK", i))
         topk_ = i;
 
-    fs::remove_all(kDir);
-    fs::remove(kDir);
-    fs::create_directory(kDir);
-    fs::create_directory(kL2IndexDir);
-    fs::create_directory(kIPIndexDir);
-
-    WriteRawDataToDisk(kRawDataPath, (const float*)xb_, (const uint32_t)nb_, (const uint32_t)dim_);
+    int no_rebuild = 0;
+    get_env("NO_REBUILD", no_rebuild);
 
     std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
     auto diskann_index_pack = knowhere::Pack(file_manager);
 
     index_ = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(
         index_type_, knowhere::Version::GetCurrentVersion().VersionNumber(), diskann_index_pack);
-    printf("[%.3f s] Building all on %d vectors\n", get_time_diff(), nb_);
-    knowhere::DataSetPtr ds_ptr = nullptr;
-    index_.value().Build(ds_ptr, conf);
+
+    if (no_rebuild == 0) {
+        fs::remove_all(kDir);
+        fs::remove(kDir);
+        fs::create_directory(kDir);
+        fs::create_directory(kL2IndexDir);
+        fs::create_directory(kIPIndexDir);
+        WriteRawDataToDisk(kRawDataPath, (const float*)xb_, (const uint32_t)nb_, (const uint32_t)dim_);
+        printf("[%.3f s] Building all on %d vectors\n", get_time_diff(), nb_);
+        knowhere::DataSetPtr ds_ptr = nullptr;
+        index_.value().Build(ds_ptr, conf);
+    } else {
+        printf("[%.3f s] NO_REBUILD=1, skipping build, index_prefix=%s\n",
+               get_time_diff(), kL2IndexPrefix.c_str());
+    }
 
     knowhere::BinarySet binset;
     index_.value().Serialize(binset);
@@ -692,7 +747,7 @@ TEST_F(Benchmark_float_qps, TEST_AISAQ) {
     printf("index size in ram is %ld bytes. \n", index_.value().Size());
 
     test_diskann<knowhere::fp32>(conf);
-}
+    }
 
 #endif
 

@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
 #include "knowhere/feder/DiskANN.h"
+#include "ub_aligned_file_reader_v2.h"
 
 #include <cstdint>
 #include <fstream>
@@ -704,7 +705,14 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
     // load diskann pq code and meta info
     std::shared_ptr<AlignedFileReader> reader = nullptr;
 
-    reader = std::make_shared<LinuxAlignedFileReader>();
+    const char* ub_shm = std::getenv("KNOWHERE_UB_SHM");
+    if (ub_shm != nullptr) {
+        const char* mb = std::getenv("KNOWHERE_UB_SIZE_MB");
+        size_t ub_sz = (size_t)(mb ? atoll(mb) : 4) * 1024UL * 1024UL;
+        reader = std::make_shared<UbAlignedFileReader>(ub_shm, ub_sz);
+    } else {
+        reader = std::make_shared<LinuxAlignedFileReader>();
+    }
 
     ssd_graph_index_ = std::make_unique<diskann::SSDGraphIndex<DataType>>(reader, diskann_metric);
     auto disk_ann_call = [&]() {
