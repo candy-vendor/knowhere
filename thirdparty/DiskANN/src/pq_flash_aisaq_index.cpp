@@ -836,6 +836,13 @@ bool PQFlashAisaqIndex<T>::aisaq_load_pq_cache(
                     return false;
                 }
             count = 0;
+            pq_vectors_buff_array[count] = iter->second;
+            if (_aisaq_rearrange_vectors_during_search) {
+                id_array[count] = _aisaq_rearranged_vectors_map[iter->first];
+            } else {
+                id_array[count] = iter->first;
+            }
+            count++;
         }
     }
     if (count != 0) {
