@@ -143,11 +143,15 @@ class UbAlignedFileReader : public AlignedFileReader {
         }
 
         auto drain_pending = [&]() {
-            for (auto& p : pending) {
+            for (size_t i = 0; i < pending.size(); ++i) {
+                auto& p = pending[i];
                 while (p.slot->done_seq.load(std::memory_order_acquire) != p.seq) {
                 }
                 if (p.slot->status != 0) {
-                    p.slot->busy.store(0, std::memory_order_release);
+                    for (size_t j = i; j < pending.size(); ++j) {
+                        pending[j].slot->busy.store(0, std::memory_order_release);
+                    }
+                    pending.clear();
                     throw std::runtime_error("UbAlignedFileReader: server read failed");
                 }
                 memcpy(p.dst, p.slot->data, p.len);

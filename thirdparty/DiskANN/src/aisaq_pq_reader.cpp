@@ -27,6 +27,19 @@
 #include "diskann/ub_pq_remote.h"
 
 // 全局偏移 → 本地 PQ 文件偏移（支持 "头部 + 分片" 布局）
+static diskann::ubpq::Remote::AsyncHandle& tl_ub_async_handle() {
+    static thread_local diskann::ubpq::Remote::AsyncHandle h;
+    return h;
+}
+
+static bool ubpq_async_enabled() {
+    static const bool enabled = []() {
+        const char* v = getenv("KNOWHERE_UB_ASYNC");
+        return !(v != nullptr && strcmp(v, "0") == 0);
+    }();
+    return enabled;
+}
+
 static uint64_t ubpq_map_off(uint64_t x) {
     static const uint64_t begin = []() {
         const char* b = getenv("KNOWHERE_UB_PQ_MAP_BEGIN");
@@ -643,14 +656,24 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
     aio_ctx.m_pending_io_count = io_count;
 
     if (!remote_reqs.empty()) {
-        if (ubr->fetch(remote_reqs) != 0) {
-            LOG_KNOWHERE_ERROR_ << "Remote PQ fetch failed";
-            for (auto &d : remote_done) aio_ctx.m_free_data_buffers.push_back(d.second);
-            aio_ctx.m_io_data_count = 0;
-            drain_ios(aio_ctx);
-            return -1;
+        if (ubpq_async_enabled()) {
+            if (ubr->submit_async(remote_reqs, remote_done, tl_ub_async_handle()) != 0) {
+                LOG_KNOWHERE_ERROR_ << "Remote PQ submit_async failed";
+                for (auto &d : remote_done) aio_ctx.m_free_data_buffers.push_back(d.second);
+                aio_ctx.m_io_data_count = 0;
+                drain_ios(aio_ctx);
+                return -1;
+            }
+        } else {
+            if (ubr->fetch(remote_reqs) != 0) {
+                LOG_KNOWHERE_ERROR_ << "Remote PQ fetch failed";
+                for (auto &d : remote_done) aio_ctx.m_free_data_buffers.push_back(d.second);
+                aio_ctx.m_io_data_count = 0;
+                drain_ios(aio_ctx);
+                return -1;
+            }
+            for (auto &d : remote_done) add_pending_io_completion_event(aio_ctx, d.first);
         }
-        for (auto &d : remote_done) add_pending_io_completion_event(aio_ctx, d.first);
     }
     return 0;
 }
@@ -661,6 +684,7 @@ int AisaqPQReader_aio::read_pq_vectors_wait_completion(AisaqPQReaderContext &ctx
     AisaqPQReaderContext_aio &aio_ctx = reinterpret_cast<AisaqPQReaderContext_aio &>(ctx);
     struct AisaqPQReaderContext_aio::io_data *io_data;
     rcount = 0;
+    const uint32_t orig_nr_events = nr_events;
     while (aio_ctx.m_pending_io_completion_events_count > 0 && rcount < max_events) {
         aio_ctx.m_pending_io_completion_events_count--;
         io_data = &aio_ctx.m_io_data[aio_ctx.m_pending_io_completion_events[aio_ctx.m_pending_io_completion_events_count]];
@@ -704,6 +728,25 @@ int AisaqPQReader_aio::read_pq_vectors_wait_completion(AisaqPQReaderContext &ctx
         }
         aio_ctx.m_pending_io_count-= ret;
     }
+    if (rcount < orig_nr_events && !tl_ub_async_handle().empty()) {
+        auto& h = tl_ub_async_handle();
+        diskann::ubpq::Remote* ubr = diskann::ubpq::Remote::get();
+        static thread_local std::vector<uint32_t> ready_vecs;
+        uint32_t want = orig_nr_events - rcount;
+        if (ubr == nullptr || ubr->poll_async(h, want, ready_vecs) != 0) {
+            LOG_KNOWHERE_ERROR_ << "Remote PQ poll_async failed";
+            if (ubr) ubr->cancel_async(h);
+            return -1;
+        }
+        for (uint32_t vidx : ready_vecs) add_pending_io_completion_event(aio_ctx, vidx);
+        while (aio_ctx.m_pending_io_completion_events_count > 0 && rcount < max_events) {
+            aio_ctx.m_pending_io_completion_events_count--;
+            io_data = &aio_ctx.m_io_data[aio_ctx.m_pending_io_completion_events[aio_ctx.m_pending_io_completion_events_count]];
+            read_vec[rcount] = io_data->vector_index;
+            pq_vectors[rcount] = io_data->buff + io_data->buff_offset;
+            rcount++;
+        }
+    }
     return 0;
 }
 
@@ -734,6 +777,9 @@ void AisaqPQReader_aio::read_pq_vectors_done(AisaqPQReaderContext &ctx)
 
 void AisaqPQReader_aio::drain_ios(AisaqPQReaderContext_aio &aio_ctx)
 {
+    if (!tl_ub_async_handle().empty()) {
+        if (auto* ubr = diskann::ubpq::Remote::get()) ubr->cancel_async(tl_ub_async_handle());
+    }
     if (aio_ctx.m_pending_io_count > 0) {
         int retries = 5;
         std::unique_ptr<io_event[]> evts = std::make_unique<io_event[]>(aio_ctx.m_pending_io_count);
