@@ -25,7 +25,17 @@
 #include "diskann/utils.h"
 #include "diskann/aisaq_pq_reader.h"
 #include "diskann/ub_pq_remote.h"
+////////////////////////////////////////////////////////////////
+#include "diskann/ub_sharded_page_cache.h"
 
+static size_t ubpq_shared_page_cache_bytes() {
+    const char* v = getenv("KNOWHERE_UB_PAGE_CACHE_MB");
+    if (v == nullptr || v[0] == '\0') return 0;
+    double mb = atof(v);
+    if (mb <= 0.0) return 0;
+    return static_cast<size_t>(mb * 1048576.0);
+}
+////////////////////////////////////////////////////////////////
 // 全局偏移 → 本地 PQ 文件偏移（支持 "头部 + 分片" 布局）
 static diskann::ubpq::Remote::AsyncHandle& tl_ub_async_handle() {
     static thread_local diskann::ubpq::Remote::AsyncHandle h;
@@ -397,6 +407,9 @@ protected:
         uint32_t vector_index;
         uint32_t buff_offset;
         uint8_t *buff;
+        //////////////////////////////////////////////////////////////
+        diskann::ubpq::ShardedPageCache::PageEntry *shared_page_entry;
+        //////////////////////////////////////////////////////////////
     };
 private:
     io_context_t m_aio_ctx;
@@ -426,6 +439,11 @@ int AisaqPQReaderContext_aio::init_context(const char *pq_file_path, uint32_t ma
         return -1;
     }
     m_io_data = new struct AisaqPQReaderContext_aio::io_data[max_ios];
+    ///////////////////////////////////////////////
+    for (uint32_t i = 0; i < max_ios; i++) {
+        m_io_data[i].shared_page_entry = nullptr;
+    }
+    ///////////////////////////////////////////////
     if (m_io_data == nullptr) {
 		cleanup_context();
         return -1;
@@ -478,6 +496,9 @@ protected:
     virtual void read_pq_vectors_done(AisaqPQReaderContext &ctx);
 private:
     void drain_ios(AisaqPQReaderContext_aio &aio_ctx);
+    /////////////////////////////////////////////////////
+    diskann::ubpq::ShardedPageCache m_shared_page_cache;
+    /////////////////////////////////////////////////////
 };
 
 AisaqPQReader_aio::AisaqPQReader_aio()
@@ -493,16 +514,34 @@ const char *AisaqPQReader_aio::get_io_engine_name()
 {
 	return "aio";
 }
-
+/*
 int AisaqPQReader_aio::init_reader(const char *pq_file_path, bool rearranged)
 {
     int rc = init_reader_common(pq_file_path, rearranged);
     if (rc != 0) {
         return rc;
     }
-    /* add engine specific initializations */
+    // add engine specific initializations
     return 0;
 }
+*/
+
+/////////////////////////////////////////////////////////////////////////////////////
+int AisaqPQReader_aio::init_reader(const char *pq_file_path, bool rearranged)
+{
+    int rc = init_reader_common(pq_file_path, rearranged);
+    if (rc != 0) {
+        return rc;
+    }
+    if (m_rearranged) {
+        size_t cache_bytes = ubpq_shared_page_cache_bytes();
+        if (cache_bytes > 0) {
+            m_shared_page_cache.init(cache_bytes, m_rearranged_pq_page_size);
+        }
+    }
+    return 0;
+}
+/////////////////////////////////////////////////////////////////////////////////
 
 void AisaqPQReader_aio::cleanup_reader()
 {
@@ -549,13 +588,17 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
     diskann::ubpq::Remote *ubr = diskann::ubpq::Remote::get();
     std::vector<std::tuple<uint64_t, uint32_t, uint8_t *>> remote_reqs;
     std::vector<std::pair<uint32_t, uint8_t *>> remote_done;
+    /////////////////////////////////////////////////////////////////////////////////////////
+    std::map<uint64_t, uint32_t> remote_sectors_map; /* start sector -> root io_data index */
+    /////////////////////////////////////////////////////////////////////////////////////////
     assert(aio_ctx.m_pending_io_count == 0);
     aio_ctx.m_pending_io_completion_events_count = 0;
     io_count = 0;
     aio_ctx.m_io_data_count = 0;
+    /*
     if (m_rearranged) {
         /* handle items in cache first, this ensures best cache utilization
-           by not dropping cache items that might be needed in this iteration */
+           by not dropping cache items that might be needed in this iteration
         for (uint32_t i = 0; i < n_ids; i++) {
             io_data = aio_ctx.m_io_data + i;
             calc_pq_vector_read_params(ids[i], io_data->from_sector, io_data->to_sector, io_data->buff_offset);
@@ -566,21 +609,57 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
             uint64_t page_id = io_data->from_sector / m_rearranged_pq_sectors_per_page;
             auto iter = aio_ctx.m_cached_data_buffers.find(page_id);
             if ((io_data->in_page_cache = (iter != aio_ctx.m_cached_data_buffers.end()))) {
-                /* in cache */
+                /* in cache 
                 struct AisaqPQReaderContext::page_cache_node &cache_node = *iter->second;
-                /* move to lru back, this also ensures it will not be removed during this read sequence */
+                /* move to lru back, this also ensures it will not be removed during this read sequence 
                 aio_ctx.m_cached_data_buffers_lru_list.splice(aio_ctx.m_cached_data_buffers_lru_list.end(),
                                                               aio_ctx.m_cached_data_buffers_lru_list,
                                                               cache_node.self);
                 io_data->hooked = -1;
                 io_data->root_io = false;
                 io_data->buff = cache_node.m_buff;
-                /* mark as completed */
+                /* mark as completed 
                 add_pending_io_completion_event(aio_ctx, io_data->vector_index);
             }
         }
     }
-
+    */
+    //////////////////////////////////////////////////////////////////////////////////////////////////////////
+    if (m_rearranged) {
+        const bool use_shared_cache = m_shared_page_cache.enabled();
+        for (uint32_t i = 0; i < n_ids; i++) {
+            io_data = aio_ctx.m_io_data + i;
+            io_data->shared_page_entry = nullptr;
+            calc_pq_vector_read_params(ids[i], io_data->from_sector, io_data->to_sector, io_data->buff_offset);
+            read_sector_count = io_data->to_sector - io_data->from_sector + 1;
+            assert(read_sector_count <= m_max_io_size_sectors);
+            io_data->vector_id = ids[i];
+            io_data->vector_index = i;
+            uint64_t page_id = io_data->from_sector / m_rearranged_pq_sectors_per_page;
+            if (use_shared_cache) {
+                uint8_t *cached_ptr = m_shared_page_cache.get_and_pin(page_id, &io_data->shared_page_entry);
+                if ((io_data->in_page_cache = (cached_ptr != nullptr))) {
+                    io_data->hooked = -1;
+                    io_data->root_io = false;
+                    io_data->buff = cached_ptr;
+                    add_pending_io_completion_event(aio_ctx, io_data->vector_index);
+                }
+            } else {
+                auto iter = aio_ctx.m_cached_data_buffers.find(page_id);
+                if ((io_data->in_page_cache = (iter != aio_ctx.m_cached_data_buffers.end()))) {
+                    struct AisaqPQReaderContext::page_cache_node &cache_node = *iter->second;
+                    aio_ctx.m_cached_data_buffers_lru_list.splice(aio_ctx.m_cached_data_buffers_lru_list.end(),
+                                                                  aio_ctx.m_cached_data_buffers_lru_list,
+                                                                  cache_node.self);
+                    io_data->hooked = -1;
+                    io_data->root_io = false;
+                    io_data->buff = cache_node.m_buff;
+                    add_pending_io_completion_event(aio_ctx, io_data->vector_index);
+                }
+            }
+        }
+    }
+    ////////////////////////////////////////////////////////////////////////////////////////////////////////////
     for (uint32_t i = 0; i < n_ids; i++) {
         io_data = aio_ctx.m_io_data + i;
         if (m_rearranged) {
@@ -596,7 +675,7 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
             io_data->vector_id = ids[i];
             io_data->vector_index = i;
         }
-        if (ubr != nullptr &&
+        /* if (ubr != nullptr &&
             !ubr->is_local(io_data->from_sector * SECTOR_SIZE,
                            (uint64_t)read_sector_count * SECTOR_SIZE)) {
             io_data->hooked = -1;
@@ -610,6 +689,38 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
             remote_reqs.emplace_back(io_data->from_sector * SECTOR_SIZE,
                                      read_sector_count * SECTOR_SIZE, io_data->buff);
             remote_done.emplace_back(io_data->vector_index, io_data->buff);
+            aio_ctx.m_io_data_count++;
+            continue;
+        } */
+          if (ubr != nullptr &&
+            !ubr->is_local(io_data->from_sector * SECTOR_SIZE,
+                           (uint64_t)read_sector_count * SECTOR_SIZE)) {
+            auto r_it = remote_sectors_map.find(io_data->from_sector);
+            if (r_it != remote_sectors_map.end() &&
+                aio_ctx.m_io_data[r_it->second].to_sector >= io_data->to_sector) {
+                uint8_t *shared_buff = aio_ctx.m_io_data[r_it->second].buff;
+                io_data->hooked = -1;
+                io_data->root_io = false;
+                io_data->buff = shared_buff;
+                remote_reqs.emplace_back(io_data->from_sector * SECTOR_SIZE,
+                                         read_sector_count * SECTOR_SIZE, shared_buff);
+                remote_done.emplace_back(io_data->vector_index, nullptr);
+            } else {
+                io_data->hooked = -1;
+                io_data->root_io = true;
+                io_data->buff = get_free_data_buffer(aio_ctx);
+                if (io_data->buff == nullptr) {
+                    LOG_KNOWHERE_ERROR_ << "No data buffer for remote PQ vectors";
+                    drain_ios(aio_ctx);
+                    return -1;
+                }
+                if (r_it == remote_sectors_map.end()) {
+                    remote_sectors_map[io_data->from_sector] = i;
+                }
+                remote_reqs.emplace_back(io_data->from_sector * SECTOR_SIZE,
+                                         read_sector_count * SECTOR_SIZE, io_data->buff);
+                remote_done.emplace_back(io_data->vector_index, io_data->buff);
+            }
             aio_ctx.m_io_data_count++;
             continue;
         }
@@ -659,7 +770,13 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
         if (ubpq_async_enabled()) {
             if (ubr->submit_async(remote_reqs, remote_done, tl_ub_async_handle()) != 0) {
                 LOG_KNOWHERE_ERROR_ << "Remote PQ submit_async failed";
-                for (auto &d : remote_done) aio_ctx.m_free_data_buffers.push_back(d.second);
+                
+                /////////////////////////////////////////////////////////
+                for (auto &d : remote_done) {
+                  if (d.second != nullptr) aio_ctx.m_free_data_buffers.push_back(d.second);
+                } //aio_ctx.m_free_data_buffers.push_back(d.second);
+                /////////////////////////////////////////////////////////
+                
                 aio_ctx.m_io_data_count = 0;
                 drain_ios(aio_ctx);
                 return -1;
@@ -667,7 +784,13 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
         } else {
             if (ubr->fetch(remote_reqs) != 0) {
                 LOG_KNOWHERE_ERROR_ << "Remote PQ fetch failed";
-                for (auto &d : remote_done) aio_ctx.m_free_data_buffers.push_back(d.second);
+                
+                /////////////////////////////////////////////////////////
+                for (auto &d : remote_done) {
+                  if (d.second != nullptr) aio_ctx.m_free_data_buffers.push_back(d.second);
+                } //aio_ctx.m_free_data_buffers.push_back(d.second);
+                /////////////////////////////////////////////////////////
+                
                 aio_ctx.m_io_data_count = 0;
                 drain_ios(aio_ctx);
                 return -1;
@@ -749,7 +872,7 @@ int AisaqPQReader_aio::read_pq_vectors_wait_completion(AisaqPQReaderContext &ctx
     }
     return 0;
 }
-
+/*
 void AisaqPQReader_aio::read_pq_vectors_done(AisaqPQReaderContext &ctx)
 {
     AisaqPQReaderContext_aio &aio_ctx = reinterpret_cast<AisaqPQReaderContext_aio &>(ctx);
@@ -759,14 +882,62 @@ void AisaqPQReader_aio::read_pq_vectors_done(AisaqPQReaderContext &ctx)
         io_data = aio_ctx.m_io_data + i;
         if (io_data->root_io) {
             uint8_t *buff = io_data->buff;
-            if (m_rearranged) {
+            /*if (m_rearranged) {
                 uint64_t page_id = io_data->from_sector / m_rearranged_pq_sectors_per_page;
                 //assert(aio_ctx.m_cached_data_buffers.find(page_id) == aio_ctx.m_cached_data_buffers.end());
                 struct AisaqPQReaderContext::page_cache_node &cache_node =
                                 aio_ctx.m_cached_data_buffers_lru_list.emplace_back(page_id, buff);
                 cache_node.self = std::prev(aio_ctx.m_cached_data_buffers_lru_list.end());
-                /* add to cache */
+                // add to cache
                 aio_ctx.m_cached_data_buffers[page_id] = &cache_node;
+            } else {
+                aio_ctx.m_free_data_buffers.push_back(buff);
+            } 
+            if (m_rearranged) {
+                uint64_t page_id = io_data->from_sector / m_rearranged_pq_sectors_per_page;
+                if (aio_ctx.m_cached_data_buffers.find(page_id) != aio_ctx.m_cached_data_buffers.end()) {
+                    aio_ctx.m_free_data_buffers.push_back(buff);
+                } else {
+                    struct AisaqPQReaderContext::page_cache_node &cache_node =
+                                    aio_ctx.m_cached_data_buffers_lru_list.emplace_back(page_id, buff);
+                    cache_node.self = std::prev(aio_ctx.m_cached_data_buffers_lru_list.end());
+                    aio_ctx.m_cached_data_buffers[page_id] = &cache_node;
+                }
+            } else {
+                aio_ctx.m_free_data_buffers.push_back(buff);
+            }
+            
+        }
+    }
+    aio_ctx.m_io_data_count = 0;
+}*/
+void AisaqPQReader_aio::read_pq_vectors_done(AisaqPQReaderContext &ctx)
+{
+    AisaqPQReaderContext_aio &aio_ctx = reinterpret_cast<AisaqPQReaderContext_aio &>(ctx);
+    struct AisaqPQReaderContext_aio::io_data *io_data;
+    assert(aio_ctx.m_pending_io_count == 0);
+    const bool use_shared_cache = m_shared_page_cache.enabled();
+    for (uint32_t i = 0; i < aio_ctx.m_io_data_count; i++) {
+        io_data = aio_ctx.m_io_data + i;
+        if (use_shared_cache && io_data->shared_page_entry != nullptr) {
+            diskann::ubpq::ShardedPageCache::unpin(io_data->shared_page_entry);
+            io_data->shared_page_entry = nullptr;
+        }
+        if (io_data->root_io) {
+            uint8_t *buff = io_data->buff;
+            if (m_rearranged) {
+                uint64_t page_id = io_data->from_sector / m_rearranged_pq_sectors_per_page;
+                if (use_shared_cache) {
+                    m_shared_page_cache.insert(page_id, buff);
+                    aio_ctx.m_free_data_buffers.push_back(buff);
+                } else if (aio_ctx.m_cached_data_buffers.find(page_id) != aio_ctx.m_cached_data_buffers.end()) {
+                    aio_ctx.m_free_data_buffers.push_back(buff);
+                } else {
+                    struct AisaqPQReaderContext::page_cache_node &cache_node =
+                                    aio_ctx.m_cached_data_buffers_lru_list.emplace_back(page_id, buff);
+                    cache_node.self = std::prev(aio_ctx.m_cached_data_buffers_lru_list.end());
+                    aio_ctx.m_cached_data_buffers[page_id] = &cache_node;
+                }
             } else {
                 aio_ctx.m_free_data_buffers.push_back(buff);
             }
@@ -807,6 +978,16 @@ void AisaqPQReader_aio::drain_ios(AisaqPQReaderContext_aio &aio_ctx)
             aio_ctx.m_free_data_buffers.push_back(io_data->buff);
         }
     }
+    /////////////////////////////
+        if (m_shared_page_cache.enabled()) {
+        for (uint32_t i = 0; i < aio_ctx.m_current_max_ios; i++) {
+            if (aio_ctx.m_io_data[i].shared_page_entry != nullptr) {
+                diskann::ubpq::ShardedPageCache::unpin(aio_ctx.m_io_data[i].shared_page_entry);
+                aio_ctx.m_io_data[i].shared_page_entry = nullptr;
+            }
+        }
+    }
+    ///////////////////////////////
 }
 
 /**************************************/
@@ -953,6 +1134,7 @@ void AisaqPQReader::clear_page_cache(AisaqPQReaderContext &ctx)
 }
 
 /* public */
+/*
 bool AisaqPQReader::set_page_cache_size(AisaqPQReaderContext &ctx, uint64_t page_cache_size_bytes)
 {
     uint64_t page_cache_size_bytes_local = page_cache_size_bytes;
@@ -960,6 +1142,15 @@ bool AisaqPQReader::set_page_cache_size(AisaqPQReaderContext &ctx, uint64_t page
         page_cache_size_bytes_local = 0;
     }
     return ctx.set_page_cache_size(page_cache_size_bytes);
+}
+*/
+bool AisaqPQReader::set_page_cache_size(AisaqPQReaderContext &ctx, uint64_t page_cache_size_bytes)
+{
+    uint64_t page_cache_size_bytes_local = page_cache_size_bytes;
+    if (!m_rearranged || ubpq_shared_page_cache_bytes() > 0) {
+        page_cache_size_bytes_local = 0;
+    }
+    return ctx.set_page_cache_size(page_cache_size_bytes_local);
 }
 
 /* public */

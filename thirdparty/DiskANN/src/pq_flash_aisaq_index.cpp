@@ -418,10 +418,25 @@ int PQFlashAisaqIndex<T>::aisaq_load_mediods_pq(uint32_t max_ios, AisaqPQReaderC
     }
 
     /* load medoids pq vectors from media */
-    if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
+/*    if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
                             this->medoids.get(), this->num_medoids,
                             pq_chunks() * sizeof(uint8_t),
-                            aisaq_medoids_pq_vectors_buff_array) != 0) {
+                            aisaq_medoids_pq_vectors_buff_array) != 0) { */
+                            ///////////////////////////////////////////////////////////
+          std::vector<uint32_t> medoid_ids_to_read;
+          uint32_t *medoid_ids = this->medoids.get();
+          if (_aisaq_rearrange_vectors_during_search) {
+              medoid_ids_to_read.resize(this->num_medoids);
+              for (uint32_t i = 0; i < this->num_medoids; i++) {
+                  medoid_ids_to_read[i] = _aisaq_rearranged_vectors_map[medoid_ids[i]];
+              }
+              medoid_ids = medoid_ids_to_read.data();
+          }
+          if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
+                                  medoid_ids, this->num_medoids,
+                                  pq_chunks() * sizeof(uint8_t),
+                                  aisaq_medoids_pq_vectors_buff_array) != 0) {
+                                  ///////////////////////////////////////////////////////
         LOG_KNOWHERE_ERROR_ << "failed to read medoids pq vectors";
         return -1;
     }
@@ -449,11 +464,29 @@ int PQFlashAisaqIndex<T>::aisaq_load_entry_points_pq(uint32_t max_ios, std::stri
     for (uint32_t i = 0 ; i < _aisaq_num_entry_points; i++) {
         aisaq_entry_points_pq_vectors_buff_array[i] = _aisaq_entry_points_pq_vectors_buff + (i *  pq_chunks());
     }
-    if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
+/*    if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
                                 _aisaq_entry_points.get(),
                                 _aisaq_num_entry_points,
                                 pq_chunks() * sizeof(uint8_t),
-                                aisaq_entry_points_pq_vectors_buff_array) != 0) {
+                                aisaq_entry_points_pq_vectors_buff_array) != 0) { */
+                                
+        ////////////////////////////////////////////////////////////////////////////////
+        std::vector<uint32_t> ep_ids_to_read;
+        uint32_t *ep_ids = _aisaq_entry_points.get();
+        if (_aisaq_rearrange_vectors_during_search) {
+            ep_ids_to_read.resize(_aisaq_num_entry_points);
+            for (size_t i = 0; i < _aisaq_num_entry_points; i++) {
+                ep_ids_to_read[i] = _aisaq_rearranged_vectors_map[ep_ids[i]];
+            }
+            ep_ids = ep_ids_to_read.data();
+        }
+        if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
+                                    ep_ids,
+                                    _aisaq_num_entry_points,
+                                    pq_chunks() * sizeof(uint8_t),
+                                    aisaq_entry_points_pq_vectors_buff_array) != 0) {
+        ////////////////////////////////////////////////////////////////////////////////  
+                                  
         LOG_KNOWHERE_ERROR_ << "failed to read entry points pq vectors";
         return -1;
     }
